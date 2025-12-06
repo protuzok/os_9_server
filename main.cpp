@@ -54,6 +54,43 @@ std::string FileTimeToString(fs::file_time_type ftime) {
     return result;
 }
 
+// ‘ункц≥€ дл€ перев≥рки, чи в≥дпов≥даЇ р€док (text) масц≥ (pattern)
+// ѕ≥дтримуЇ '*' (багато символ≥в) та '?' (один символ)
+bool MatchPattern(const std::string& text, const std::string& pattern) {
+    const char* s = text.c_str();     // ¬каз≥вник на р€док (≥м'€ файлу)
+    const char* p = pattern.c_str();  // ¬каз≥вник на маску (*.txt)
+    const char* star = nullptr;       // ƒе була останн€ з≥рочка
+    const char* s_star = nullptr;     // ƒе ми були в текст≥, коли зустр≥ли з≥рочку
+
+    while (*s) {
+        // якщо символи зб≥гаютьс€ або в масц≥ '?', рухаЇмось дал≥
+        if (*p == *s || *p == '?') {
+            s++;
+            p++;
+            continue;
+        }
+        // якщо зустр≥ли '*', запам'€товуЇмо позиц≥ю ≥ пробуЇмо пропустити 0 символ≥в
+        if (*p == '*') {
+            star = p++;
+            s_star = s;
+            continue;
+        }
+        // якщо не зб≥глос€, але була з≥рочка -> повертаЇмось до з≥рочки 
+        // ≥ пробуЇмо "з'њсти" ще один символ у текст≥
+        if (star) {
+            p = star + 1;
+            s = ++s_star;
+            continue;
+        }
+        // якщо не зб≥глос€ ≥ з≥рочки не було - це не наш файл
+        return false;
+    }
+    // ѕропускаЇмо з≥рочки в к≥нц≥ маски (наприклад "test*")
+    while (*p == '*') p++;
+
+    return !*p; // якщо д≥йшли до к≥нц€ маски - усп≥х
+}
+
 // ќсновна функц≥€ скануванн€
 std::vector<FileInfoPacket> ScanDirectory(const std::string& subPath, const std::string& extFilter) {
     std::vector<FileInfoPacket> results;
@@ -72,12 +109,11 @@ std::vector<FileInfoPacket> ScanDirectory(const std::string& subPath, const std:
         for (const auto& entry : fs::directory_iterator(fullPath)) {
             if (entry.is_regular_file()) {
                 std::string fileName = entry.path().filename().string();
-                std::string fileExt = entry.path().extension().string();
+                // 1. ¬изначаЇмо маску. якщо ф≥льтр пустий, шукаЇмо все (*.*)
+                std::string mask = extFilter.empty() ? "*.*" : extFilter;
 
-                // ‘≥льтрац≥€ (€кщо ф≥льтр "*.*" або пустий - беремо все, ≥накше зв≥р€Їмо розширенн€)
-                bool match = (extFilter == "*.*" || extFilter.empty()) ? true : (fileExt == extFilter);
-
-                if (match) {
+                // 2. ѕерев≥р€Їмо за допомогою нашоњ функц≥њ
+                if (MatchPattern(fileName, mask)) {
                     FileInfoPacket packet;
 
                     // «аповненн€ даними
