@@ -4,6 +4,7 @@
 #include <vector>
 #include <string>
 #include <filesystem> // C++17: Для роботи з файлами
+#include <fstream>    // Для запису у файл
 #include <chrono>     // Для вимірювання часу (кешування)
 #include <ctime>      // Для форматування дати
 #include <Windows.h>
@@ -54,6 +55,27 @@ std::string FileTimeToString(fs::file_time_type ftime) {
     return result;
 }
 
+// Функція централізованого логування (Консоль + Файл)
+void Log(const std::string& message) {
+    // 1. Вивід у консоль (з кирилицею все ок, бо ми налаштували SetConsoleOutputCP)
+    std::cout << message << std::endl;
+
+    // 2. Запис у файл
+    std::ofstream logFile("server_log.txt", std::ios::app); // mode: append
+    if (logFile.is_open()) {
+        // Отримуємо поточний час
+        time_t now = time(0);
+        char dt[30];
+        ctime_s(dt, sizeof(dt), &now);
+        std::string timeStr(dt);
+        if (!timeStr.empty()) timeStr.pop_back(); // Видаляємо зайвий ентер
+
+        // У файл пишемо з часовою міткою
+        logFile << "[" << timeStr << "] " << message << "\n";
+        logFile.close();
+    }
+}
+
 // Функція для перевірки, чи відповідає рядок (text) масці (pattern)
 // Підтримує '*' (багато символів) та '?' (один символ)
 bool MatchPattern(const std::string& text, const std::string& pattern) {
@@ -100,7 +122,7 @@ std::vector<FileInfoPacket> ScanDirectory(const std::string& subPath, const std:
 
     // Перевірка, чи існує папка
     if (!fs::exists(fullPath) || !fs::is_directory(fullPath)) {
-        std::cout << "[Info] Папка не знайдена: " << fullPath << "\n";
+        Log("[Info] Папка не знайдена: " + fullPath.string());
         return results; // Повертаємо пустий список
     }
 
@@ -127,7 +149,7 @@ std::vector<FileInfoPacket> ScanDirectory(const std::string& subPath, const std:
         }
     }
     catch (const std::exception& e) {
-        std::cout << "[Error] Помилка доступу до файлів: " << e.what() << "\n";
+        Log("[Error] Помилка доступу до файлів: " + std::string(e.what()));
     }
 
     return results;
@@ -139,7 +161,7 @@ int main() {
     // 1. Створення робочої директорії, якщо її немає
     if (!fs::exists(ROOT_DIR)) {
         fs::create_directory(ROOT_DIR);
-        std::cout << "Створено папку '" << ROOT_DIR << "'. Покладіть туди файли для тесту.\n";
+        Log("Створено папку '" + ROOT_DIR + "'. Покладіть туди файли для тесту.");
     }
 
     // 2. Ініціалізація WinSock
@@ -160,15 +182,15 @@ int main() {
     freeaddrinfo(result);
 
     listen(ListenSocket, SOMAXCONN);
-    std::cout << ">>> СЕРВЕР ГОТОВИЙ (Порт " << DEFAULT_PORT << ") <<<\n";
-    std::cout << "Робоча папка: " << fs::absolute(ROOT_DIR) << "\n";
+    Log(">>> СЕРВЕР ГОТОВИЙ (Порт " + std::string(DEFAULT_PORT) + ") <<<");
+    Log("Робоча папка: " + fs::absolute(ROOT_DIR).string());
 
     // 3. Головний цикл
     while (true) {
         SOCKET ClientSocket = accept(ListenSocket, NULL, NULL);
         if (ClientSocket == INVALID_SOCKET) continue;
 
-        std::cout << "\n[Connect] Клієнт підключився.\n";
+        Log("\n[Connect] Клієнт підключився.");
 
         // Отримання запиту
         RequestPacket req;
@@ -178,7 +200,7 @@ int main() {
             std::string reqPath = req.path;
             std::string reqExt = req.extension;
 
-            std::cout << "Запит: Папка='" << reqPath << "', Тип='" << reqExt << "'\n";
+            Log("Запит: Папка='" + reqPath + "', Тип='" + reqExt + "'");
 
             std::vector<FileInfoPacket> filesToSend;
             bool fromCache = false;
@@ -190,12 +212,12 @@ int main() {
 
             // Перевірка умов кешу: пройшло < 5 с ТА параметри збігаються
             if (elapsed < 5 && g_cache.pathKey == reqPath && g_cache.extKey == reqExt) {
-                std::cout << "[Cache] Використано кеш (запиту " << elapsed << "с).\n";
+                Log("[Cache] Використано кеш (запиту " + std::to_string(elapsed) + "с).");
                 filesToSend = g_cache.data;
                 fromCache = true;
             }
             else {
-                std::cout << "[Disk] Сканування диску...\n";
+                Log("[Disk] Сканування диску...");
                 // Реальне сканування
                 filesToSend = ScanDirectory(reqPath, reqExt);
 
@@ -216,7 +238,7 @@ int main() {
                 send(ClientSocket, (char*)&file, sizeof(file), 0);
             }
 
-            std::cout << "[Done] Відправлено " << count << " записів.\n";
+            Log("[Done] Відправлено " + std::to_string(count) + " записів.");
         }
 
         closesocket(ClientSocket);
