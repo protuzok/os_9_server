@@ -3,45 +3,72 @@
 #include <ws2tcpip.h>
 #include <vector>
 #include <string>
-#include <filesystem> // C++17: Для роботи з файлами
-#include <fstream>    // Для запису у файл
-#include <chrono>     // Для вимірювання часу (кешування)
-#include <ctime>      // Для форматування дати
+#include <filesystem>
+#include <fstream>
+#include <chrono>
+#include <ctime>
 #include <Windows.h>
-
-#pragma comment(lib, "ws2_32.lib")
 
 namespace fs = std::filesystem;
 
-// === НАЛАШТУВАННЯ ===
-const char* DEFAULT_PORT = "8080";
-const std::string ROOT_DIR = "ServerRoot"; // Назва "пісочниці"
+#pragma region Configuration
 
-// === ПРОТОКОЛ (Має збігатися з Клієнтом) ===
+// Порт за замовчуванням для прослуховування вхідних з'єднань.
+const char* DEFAULT_PORT = "8080";
+
+// Назва кореневої папки-пісочниці.
+// Сервер обмежує доступ до файлової системи лише цією директорією з міркувань безпеки.
+const std::string ROOT_DIR = "ServerRoot";
+
+#pragma endregion
+
+#pragma region Protocol Definitions
+
+/// <summary>
+/// Структура пакету запиту від Клієнта.
+/// Використовує фіксовані масиви char для безпечної бінарної серіалізації (POD-тип).
+/// </summary>
 struct RequestPacket {
-    char path[256];
-    char extension[16];
+    char path[256];      // Відносний шлях до папки
+    char extension[16];  // Маска пошуку (напр. "*.txt")
 };
 
+/// <summary>
+/// Структура пакету відповіді про файл.
+/// </summary>
 struct FileInfoPacket {
     char name[256];
     char date[32];
     long size;
 };
 
-// === СТРУКТУРА КЕШУ ===
+#pragma endregion
+
+#pragma region Cache System
+
+/// <summary>
+/// Структура для зберігання результатів останнього запиту.
+/// Дозволяє зменшити навантаження на диск при частих однакових запитах.
+/// </summary>
 struct Cache {
-    std::chrono::steady_clock::time_point timestamp; // Коли був запит
-    std::string pathKey;      // Яку папку питали
-    std::string extKey;       // Яке розширення питали
-    std::vector<FileInfoPacket> data; // Збережені результати
+    std::chrono::steady_clock::time_point timestamp; // Часова мітка останнього оновлення
+    std::string pathKey;                             // Ключ кешу: шлях
+    std::string extKey;                              // Ключ кешу: розширення
+    std::vector<FileInfoPacket> data;                // Закешовані дані
 } g_cache;
 
-// === ДОПОМІЖНІ ФУНКЦІЇ ===
+#pragma endregion
 
-// Конвертація часу файлу у рядок дати
+#pragma region Helper Functions
+
+/// <summary>
+/// Конвертує системний час файлу у читабельний рядок дати.
+/// </summary>
+/// <param name="ftime">Час останньої зміни файлу (std::filesystem format).</param>
+/// <returns>Рядок формату "Www Mmm dd hh:mm:ss yyyy".</returns>
 std::string FileTimeToString(fs::file_time_type ftime) {
-    // Конвертація file_time_type у time_t (трохи складно у C++, але це стандартний метод)
+    // Filesystem clock відрізняється від системного годинника, тому потрібна конвертація
+    // для отримання коректної календарної дати.
     auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
         ftime - fs::file_time_type::clock::now() + std::chrono::system_clock::now()
     );
@@ -49,96 +76,113 @@ std::string FileTimeToString(fs::file_time_type ftime) {
 
     char buffer[32];
     ctime_s(buffer, sizeof(buffer), &tt);
-    // ctime додає \n в кінці, приберемо його
+
     std::string result(buffer);
+    // ctime додає символ нового рядка в кінці, який може порушити форматування логів/UI.
     if (!result.empty() && result.back() == '\n') result.pop_back();
     return result;
 }
 
-// Функція централізованого логування (Консоль + Файл)
+/// <summary>
+/// Здійснює запис повідомлень одночасно у консоль та у лог-файл.
+/// </summary>
+/// <param name="message">Текст повідомлення.</param>
 void Log(const std::string& message) {
-    // 1. Вивід у консоль (з кирилицею все ок, бо ми налаштували SetConsoleOutputCP)
+    // Вивід у консоль безпечний для кирилиці завдяки попередньому виклику SetConsoleOutputCP(1251).
     std::cout << message << std::endl;
 
-    // 2. Запис у файл
-    std::ofstream logFile("server_log.txt", std::ios::app); // mode: append
+    // Відкриваємо файл у режимі додавання (append), щоб зберегти історію попередніх запусків.
+    std::ofstream logFile("server_log.txt", std::ios::app);
     if (logFile.is_open()) {
-        // Отримуємо поточний час
         time_t now = time(0);
         char dt[30];
         ctime_s(dt, sizeof(dt), &now);
         std::string timeStr(dt);
-        if (!timeStr.empty()) timeStr.pop_back(); // Видаляємо зайвий ентер
+        if (!timeStr.empty()) timeStr.pop_back();
 
-        // У файл пишемо з часовою міткою
         logFile << "[" << timeStr << "] " << message << "\n";
         logFile.close();
     }
 }
 
-// Функція для перевірки, чи відповідає рядок (text) масці (pattern)
-// Підтримує '*' (багато символів) та '?' (один символ)
+/// <summary>
+/// Перевіряє відповідність рядка заданій масці (Wildcard matching).
+/// Реалізовано вручну, щоб уникнути залежності від специфічних Windows-бібліотек (Shlwapi).
+/// </summary>
+/// <param name="text">Текст для перевірки (напр. ім'я файлу).</param>
+/// <param name="pattern">Маска з підтримкою '*' та '?'.</param>
+/// <returns>true, якщо текст відповідає масці.</returns>
 bool MatchPattern(const std::string& text, const std::string& pattern) {
-    const char* s = text.c_str();     // Вказівник на рядок (ім'я файлу)
-    const char* p = pattern.c_str();  // Вказівник на маску (*.txt)
-    const char* star = nullptr;       // Де була остання зірочка
-    const char* s_star = nullptr;     // Де ми були в тексті, коли зустріли зірочку
+    const char* s = text.c_str();
+    const char* p = pattern.c_str();
+    const char* star = nullptr;
+    const char* s_star = nullptr;
 
     while (*s) {
-        // Якщо символи збігаються або в масці '?', рухаємось далі
+        // Звичайний збіг символів або одиничний джокер '?'
         if (*p == *s || *p == '?') {
             s++;
             p++;
             continue;
         }
-        // Якщо зустріли '*', запам'ятовуємо позицію і пробуємо пропустити 0 символів
+        // Обробка багатосимвольного джокера '*'
+        // Запам'ятовуємо позицію зірочки для можливого бектрекінгу (повернення назад)
         if (*p == '*') {
             star = p++;
             s_star = s;
             continue;
         }
-        // Якщо не збіглося, але була зірочка -> повертаємось до зірочки 
-        // і пробуємо "з'їсти" ще один символ у тексті
+        // Якщо символи не збіглися, але була активна зірочка - пробуємо
+        // "поглинути" ще один символ тексту зірочкою.
         if (star) {
             p = star + 1;
             s = ++s_star;
             continue;
         }
-        // Якщо не збіглося і зірочки не було - це не наш файл
         return false;
     }
-    // Пропускаємо зірочки в кінці маски (наприклад "test*")
+
+    // Пропускаємо залишкові зірочки в кінці патерну (напр. "file*")
     while (*p == '*') p++;
 
-    return !*p; // Якщо дійшли до кінця маски - успіх
+    return !*p;
 }
 
-// Основна функція сканування
+#pragma endregion
+
+#pragma region Business Logic
+
+/// <summary>
+/// Сканує директорію та повертає список файлів, що відповідають фільтру.
+/// </summary>
+/// <param name="subPath">Відносний шлях всередині ServerRoot.</param>
+/// <param name="extFilter">Маска розширення файлів.</param>
+/// <returns>Вектор структур з інформацією про файли.</returns>
 std::vector<FileInfoPacket> ScanDirectory(const std::string& subPath, const std::string& extFilter) {
     std::vector<FileInfoPacket> results;
 
-    // Формуємо повний шлях: ServerRoot + / + subPath
+    // Використовуємо path::operator/ для коректного формування шляху незалежно від ОС.
     fs::path fullPath = fs::path(ROOT_DIR) / subPath;
 
-    // Перевірка, чи існує папка
+    // Перевірка існування директорії перед ітерацією запобігає виняткам fs::directory_iterator.
     if (!fs::exists(fullPath) || !fs::is_directory(fullPath)) {
         Log("[Info] Папка не знайдена: " + fullPath.string());
-        return results; // Повертаємо пустий список
+        return results;
     }
 
     try {
-        // Проходимо по всіх файлах у папці
         for (const auto& entry : fs::directory_iterator(fullPath)) {
+            // Обробляємо лише файли, ігноруючи підпапки та символічні посилання.
             if (entry.is_regular_file()) {
                 std::string fileName = entry.path().filename().string();
-                // 1. Визначаємо маску. Якщо фільтр пустий, шукаємо все (*.*)
+
+                // Якщо фільтр порожній, застосовуємо дефолтний ("все"), щоб уникнути логічних помилок.
                 std::string mask = extFilter.empty() ? "*.*" : extFilter;
 
-                // 2. Перевіряємо за допомогою нашої функції
                 if (MatchPattern(fileName, mask)) {
                     FileInfoPacket packet;
 
-                    // Заповнення даними
+                    // Використовуємо безпечні функції копіювання рядків (strcpy_s) для уникнення buffer overflow.
                     strcpy_s(packet.name, fileName.c_str());
                     strcpy_s(packet.date, FileTimeToString(entry.last_write_time()).c_str());
                     packet.size = static_cast<long>(entry.file_size());
@@ -149,51 +193,60 @@ std::vector<FileInfoPacket> ScanDirectory(const std::string& subPath, const std:
         }
     }
     catch (const std::exception& e) {
+        // Перехоплення винятків необхідне, оскільки доступ до файлів може бути обмежений правами ОС.
         Log("[Error] Помилка доступу до файлів: " + std::string(e.what()));
     }
 
     return results;
 }
 
+#pragma endregion
+
+#pragma region Application Entry Point
+
 int main() {
+    // Встановлення кодової сторінки 1251 для коректного відображення кирилиці у консолі.
     SetConsoleOutputCP(1251);
 
-    // 1. Створення робочої директорії, якщо її немає
+    // Ініціалізація "пісочниці" сервера. Створюємо папку автоматично для зручності тестування.
     if (!fs::exists(ROOT_DIR)) {
         fs::create_directory(ROOT_DIR);
         Log("Створено папку '" + ROOT_DIR + "'. Покладіть туди файли для тесту.");
     }
 
-    // 2. Ініціалізація WinSock
+    // Ініціалізація бібліотеки WinSock (обов'язково для Windows).
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) return 1;
 
+    // Налаштування адресної структури для сервера.
     struct addrinfo* result = NULL;
     struct addrinfo hints;
     ZeroMemory(&hints, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_INET;       // IPv4
+    hints.ai_socktype = SOCK_STREAM; // TCP (гарантована доставка)
     hints.ai_protocol = IPPROTO_TCP;
-    hints.ai_flags = AI_PASSIVE;
+    hints.ai_flags = AI_PASSIVE;     // Вказує, що сокет буде використовуватись для bind()
 
     getaddrinfo(NULL, DEFAULT_PORT, &hints, &result);
     SOCKET ListenSocket = socket(result->ai_family, result->ai_socktype, result->ai_protocol);
     bind(ListenSocket, result->ai_addr, (int)result->ai_addrlen);
     freeaddrinfo(result);
 
+    // Початок прослуховування черги вхідних з'єднань.
     listen(ListenSocket, SOMAXCONN);
     Log(">>> СЕРВЕР ГОТОВИЙ (Порт " + std::string(DEFAULT_PORT) + ") <<<");
     Log("Робоча папка: " + fs::absolute(ROOT_DIR).string());
 
-    // 3. Головний цикл
+    // Безкінечний цикл обробки клієнтів.
     while (true) {
+        // Блокуючий виклик: чекаємо на з'єднання.
         SOCKET ClientSocket = accept(ListenSocket, NULL, NULL);
         if (ClientSocket == INVALID_SOCKET) continue;
 
         Log("\n[Connect] Клієнт підключився.");
 
-        // Отримання запиту
         RequestPacket req;
+        // Очікуємо структуру фіксованого розміру.
         int iResult = recv(ClientSocket, (char*)&req, sizeof(req), 0);
 
         if (iResult > 0) {
@@ -207,10 +260,10 @@ int main() {
 
             // --- ЛОГІКА КЕШУВАННЯ ---
             auto now = std::chrono::steady_clock::now();
-            // Час, що пройшов з минулого запиту (у секундах)
             auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - g_cache.timestamp).count();
 
-            // Перевірка умов кешу: пройшло < 5 с ТА параметри збігаються
+            // Перевіряємо валідність кешу (5 секунд + ідентичність параметрів),
+            // щоб уникнути зайвих операцій читання диску (I/O).
             if (elapsed < 5 && g_cache.pathKey == reqPath && g_cache.extKey == reqExt) {
                 Log("[Cache] Використано кеш (запиту " + std::to_string(elapsed) + "с).");
                 filesToSend = g_cache.data;
@@ -218,10 +271,9 @@ int main() {
             }
             else {
                 Log("[Disk] Сканування диску...");
-                // Реальне сканування
                 filesToSend = ScanDirectory(reqPath, reqExt);
 
-                // Оновлення кешу
+                // Оновлюємо стан кешу для наступних запитів.
                 g_cache.timestamp = now;
                 g_cache.pathKey = reqPath;
                 g_cache.extKey = reqExt;
@@ -229,11 +281,11 @@ int main() {
             }
             // ------------------------
 
-            // Відправка кількості файлів
+            // Крок 1: Відправляємо кількість записів, щоб клієнт знав скільки ітерацій recv робити.
             int count = (int)filesToSend.size();
             send(ClientSocket, (char*)&count, sizeof(count), 0);
 
-            // Відправка самих файлів
+            // Крок 2: Відправляємо дані поштучно.
             for (const auto& file : filesToSend) {
                 send(ClientSocket, (char*)&file, sizeof(file), 0);
             }
@@ -241,6 +293,7 @@ int main() {
             Log("[Done] Відправлено " + std::to_string(count) + " записів.");
         }
 
+        // Закриваємо з'єднання з конкретним клієнтом, але продовжуємо слухати порт.
         closesocket(ClientSocket);
     }
 
@@ -248,3 +301,5 @@ int main() {
     WSACleanup();
     return 0;
 }
+
+#pragma endregion
